@@ -123,6 +123,24 @@ def listar_parcelas(jwt, tipo, ini, fim, tipo_datas):
     return out
 
 
+def listar_parcelas_por_dia(jwt, ini, fim, tipo_datas):
+    """Despesas e receitas de ini a fim, um dia por chamada (janela d..d+1). Sem repetir ParcelaId."""
+    vistos, out = set(), []
+    d, f = dt.date.fromisoformat(ini), dt.date.fromisoformat(fim)
+    while d <= f:
+        a, b = d.isoformat(), min(d + dt.timedelta(days=1), f).isoformat()
+        for tipo in ('Despesa', 'Receita'):
+            for p in listar_parcelas(jwt, tipo, a, b, tipo_datas):
+                k = str(p.get('ParcelaId'))
+                if k not in vistos:
+                    vistos.add(k)
+                    out.append(p)
+            time.sleep(PAUSA)
+        d += dt.timedelta(days=1)
+    print(f'   parcelas por dia {ini}..{fim}: {len(out)} distintas', flush=True)
+    return out
+
+
 def listar_abertos(jwt, ini, fim):
     """Despesas em aberto por vencimento, todas as páginas. Devolve (parcelas, chamadas).
     Qualquer falha propaga: lista incompleta NUNCA vai para a conferência."""
@@ -256,8 +274,9 @@ def camada_incremental(cur, dias=7):
     jwt = login()
     sync_cadastros(cur, jwt)
 
-    parc = listar_parcelas(jwt, 'Despesa', ini, fim, 'Atualização') + \
-           listar_parcelas(jwt, 'Receita', ini, fim, 'Atualização')
+    # 05/12/2026: a janela de 7 dias numa chamada só passou a estourar o tempo do F360 (TimeoutError em 04 e 05/12,
+    # depois da reabertura das lojas 16/30). Agora pede um dia por vez (janelas d..d+1, sobrepostas) e tira repetidos.
+    parc = listar_parcelas_por_dia(jwt, ini, fim, 'Atualização')
     tot, rej = sync(cur, 'f360_sync_parcelas', 'incremental', 'Atualização', ini, fim, parc)
     print(f'   parcelas: {len(parc)} recebidas | {dict(tot)} | rejeitadas {len(rej)}', flush=True)
 
