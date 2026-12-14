@@ -44,6 +44,10 @@ STATUS_ABERTOS = 'Aberto'         # = 'Aberto (A Vencer)' + 'Aberto (Vencido)' �
 # Também grava no log a resposta que o F360 manda junto com o erro (antes só ficava "HTTP Error 400").
 _TOKEN = {'jwt': None, 'em': 0.0}
 RENOVAR_TOKEN_S = 45 * 60
+TIMEOUT_S = 300          # 14/12/2026: era 180; o F360 está demorando mais que 3 min em algumas chamadas
+# 14/12/2026: dias que falharam nas 3 tentativas são pulados (a rodada segue e grava o resto);
+# no fim o motor termina VERMELHO listando o que pulou. A janela de 7 dias da próxima rodada recupera.
+PULADOS = []
 
 
 def login():
@@ -85,7 +89,10 @@ def _get(jwt, path, params=None, tentativas=3):
         rq = urllib.request.Request(B + path + q, headers={'Authorization': 'Bearer ' + _token(jwt),
                                                             'Content-Type': 'application/json'})
         try:
-            d = json.loads(urllib.request.urlopen(rq, timeout=180).read().decode('utf-8-sig'))
+            t0 = time.time()
+            d = json.loads(urllib.request.urlopen(rq, timeout=TIMEOUT_S).read().decode('utf-8-sig'))
+            if time.time() - t0 > 60:
+                print(f'   lento: {path} levou {time.time() - t0:.0f}s', flush=True)
             if not d.get('Ok'):
                 raise RuntimeError(f'API nao-OK em {path}: {str(d)[:200]}')
             return d['Result']
@@ -112,7 +119,10 @@ def _post(jwt, path, corpo, tentativas=3):
                                     headers={'Authorization': 'Bearer ' + _token(jwt),
                                              'Content-Type': 'application/json'})
         try:
-            d = json.loads(urllib.request.urlopen(rq, timeout=180).read().decode('utf-8-sig'))
+            t0 = time.time()
+            d = json.loads(urllib.request.urlopen(rq, timeout=TIMEOUT_S).read().decode('utf-8-sig'))
+            if time.time() - t0 > 60:
+                print(f'   lento: {path} levou {time.time() - t0:.0f}s', flush=True)
             if d.get('Ok') is False or not isinstance(d.get('Result'), dict):
                 raise RuntimeError(f'API nao-OK/sem Result em {path}: {str(d)[:200]}')
             return d['Result']
@@ -176,19 +186,57 @@ def listar_parcelas(jwt, tipo, ini, fim, tipo_datas):
 
 def listar_parcelas_por_dia(jwt, ini, fim, tipo_datas):
     """Despesas e receitas de ini a fim, um dia por chamada (janela d..d+1). Sem repetir ParcelaId."""
-    vistos, out = set(), []
+    vistos, out, chamadas, falhas = set(), [], 0, 0
     d, f = dt.date.fromisoformat(ini), dt.date.fromisoformat(fim)
     while d <= f:
         a, b = d.isoformat(), min(d + dt.timedelta(days=1), f).isoformat()
         for tipo in ('Despesa', 'Receita'):
-            for p in listar_parcelas(jwt, tipo, a, b, tipo_datas):
+            chamadas += 1
+            try:
+                lote = listar_parcelas(jwt, tipo, a, b, tipo_datas)
+            except (OSError, RuntimeError, json.JSONDecodeError, http.client.HTTPException) as e:
+                falhas += 1
+                PULADOS.append(f'títulos {tipo} {a}..{b} ({tipo_datas}): {type(e).__name__}')
+                print(f'   ⚠️  títulos {tipo} {a}..{b}: falhou nas 3 tentativas, dia PULADO — {type(e).__name__}', flush=True)
+                continue
+            for p in lote:
                 k = str(p.get('ParcelaId'))
                 if k not in vistos:
                     vistos.add(k)
                     out.append(p)
             time.sleep(PAUSA)
         d += dt.timedelta(days=1)
-    print(f'   parcelas por dia {ini}..{fim}: {len(out)} distintas', flush=True)
+    if chamadas and falhas == chamadas:
+        raise RuntimeError(f'títulos: todas as {chamadas} chamadas falharam ({ini}..{fim})')
+    print(f'   parcelas por dia {ini}..{fim}: {len(out)} distintas ({falhas} de {chamadas} chamadas puladas)', flush=True)
+    return out
+
+
+def listar_cartoes_por_dia(jwt, ini, fim, tipo_datas):
+    """14/12/2026: cartões um dia por chamada (como os títulos), pulando o dia que falhar. Sem repetir ParcelaId."""
+    vistos, out, chamadas, falhas = set(), [], 0, 0
+    d, f = dt.date.fromisoformat(ini), dt.date.fromisoformat(fim)
+    while d <= f:
+        a, b = d.isoformat(), min(d + dt.timedelta(days=1), f).isoformat()
+        chamadas += 1
+        try:
+            lote = listar_cartoes(jwt, a, b, tipo_datas)
+        except (OSError, json.JSONDecodeError, http.client.HTTPException) as e:
+            falhas += 1
+            PULADOS.append(f'cartões {a}..{b} ({tipo_datas}): {type(e).__name__}')
+            print(f'   ⚠️  cartões {a}..{b}: falhou nas 3 tentativas, dia PULADO — {type(e).__name__}', flush=True)
+            d += dt.timedelta(days=1)
+            continue
+        for p in lote:
+            k = str(p.get('ParcelaId'))
+            if k not in vistos:
+                vistos.add(k)
+                out.append(p)
+        time.sleep(PAUSA)
+        d += dt.timedelta(days=1)
+    if chamadas and falhas == chamadas:
+        raise OSError(f'cartões: todas as {chamadas} chamadas falharam ({ini}..{fim})')
+    print(f'   cartões por dia {ini}..{fim}: {len(out)} distintos ({falhas} de {chamadas} chamadas puladas)', flush=True)
     return out
 
 
@@ -332,7 +380,7 @@ def camada_incremental(cur, dias=7):
     print(f'   parcelas: {len(parc)} recebidas | {dict(tot)} | rejeitadas {len(rej)}', flush=True)
 
     try:
-        cart = listar_cartoes(jwt, ini, fim, 'Atualização')
+        cart = listar_cartoes_por_dia(jwt, ini, fim, 'Atualização')
         tot, rej = sync(cur, 'f360_sync_cartoes', 'incremental', 'Atualização', ini, fim, cart)
         print(f'   cartoes:  {len(cart)} recebidas | {dict(tot)} | rejeitadas {len(rej)}', flush=True)
     except RuntimeError as e:
@@ -571,3 +619,8 @@ if __name__ == '__main__':
     finally:
         con.close()
     print(f'FIM · {(time.time() - t0)/60:.1f} min', flush=True)
+    if PULADOS:
+        print(f'⚠️  {len(PULADOS)} chamada(s) PULADA(S) — dados gravados, mas incompletos até a próxima rodada:', flush=True)
+        for x in PULADOS:
+            print(f'   - {x}', flush=True)
+        sys.exit(1)
