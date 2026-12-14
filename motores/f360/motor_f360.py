@@ -38,18 +38,52 @@ STATUS_ABERTOS = 'Aberto'         # = 'Aberto (A Vencer)' + 'Aberto (Vencido)' �
 
 
 # ----------------------------------------------------------------------------- API
+# 14/12/2026: o token do F360 vale cerca de 1 hora. Com o F360 lento, a rodada passou de 1 hora e
+# morria com "HTTP Error 401: Unauthorized" (13 e 14/12). Agora o motor guarda o token, entra de novo
+# a cada 45 min e, se tomar 401, entra de novo e repete o pedido (sem gastar uma das tentativas).
+# Também grava no log a resposta que o F360 manda junto com o erro (antes só ficava "HTTP Error 400").
+_TOKEN = {'jwt': None, 'em': 0.0}
+RENOVAR_TOKEN_S = 45 * 60
+
+
 def login():
     r = urllib.request.Request(B + '/PublicLoginAPI/DoLogin',
                                data=json.dumps({'token': os.environ['F360_KEY']}).encode(),
                                headers={'Content-Type': 'application/json'})
-    return json.loads(urllib.request.urlopen(r, timeout=120).read().decode('utf-8-sig'))['Token']
+    jwt = json.loads(urllib.request.urlopen(r, timeout=120).read().decode('utf-8-sig'))['Token']
+    _TOKEN['jwt'], _TOKEN['em'] = jwt, time.time()
+    return jwt
+
+
+def _token(jwt):
+    """Token a usar agora: o mais novo que o motor tem; entra de novo se passou de 45 min."""
+    if _TOKEN['jwt'] is None:
+        _TOKEN['jwt'], _TOKEN['em'] = jwt, time.time()
+    if time.time() - _TOKEN['em'] > RENOVAR_TOKEN_S:
+        print('   token com mais de 45 min: entrando de novo no F360', flush=True)
+        login()
+    return _TOKEN['jwt']
+
+
+def _detalhe(e):
+    """Texto do erro com o corpo da resposta do F360, quando houver."""
+    msg = f'{type(e).__name__}: {e}'
+    if isinstance(e, urllib.error.HTTPError):
+        try:
+            corpo = e.read().decode('utf-8-sig', 'replace').strip()
+            if corpo:
+                msg += f' | resposta do F360: {corpo[:400]}'
+        except Exception:
+            pass
+    return msg
 
 
 def _get(jwt, path, params=None, tentativas=3):
     q = ('?' + urllib.parse.urlencode(params)) if params else ''
-    rq = urllib.request.Request(B + path + q, headers={'Authorization': 'Bearer ' + jwt,
-                                                        'Content-Type': 'application/json'})
-    for t in range(1, tentativas + 1):
+    t, relogin = 1, 0
+    while True:
+        rq = urllib.request.Request(B + path + q, headers={'Authorization': 'Bearer ' + _token(jwt),
+                                                            'Content-Type': 'application/json'})
         try:
             d = json.loads(urllib.request.urlopen(rq, timeout=180).read().decode('utf-8-sig'))
             if not d.get('Ok'):
@@ -57,27 +91,44 @@ def _get(jwt, path, params=None, tentativas=3):
             return d['Result']
         except (OSError, RuntimeError, json.JSONDecodeError, http.client.HTTPException) as e:
             # OSError cobre TimeoutError, ConnectionError e urllib.error.URLError/HTTPError
+            if isinstance(e, urllib.error.HTTPError) and e.code == 401 and relogin < 2:
+                relogin += 1
+                print(f'   401 em {path}: entrando de novo no F360 e repetindo', flush=True)
+                login()
+                continue
+            det = _detalhe(e)
             if t == tentativas:
+                print(f'   falhou em {path}: {det[:500]}', flush=True)
                 raise
-            print(f'   retry {t}/{tentativas} em {path}: {type(e).__name__}: {str(e)[:120]}', flush=True)
+            print(f'   retry {t}/{tentativas} em {path}: {det[:300]}', flush=True)
             time.sleep(20 * t)
+            t += 1
 
 
 def _post(jwt, path, corpo, tentativas=3):
-    rq = urllib.request.Request(B + path, data=json.dumps(corpo).encode(),
-                                headers={'Authorization': 'Bearer ' + jwt,
-                                         'Content-Type': 'application/json'})
-    for t in range(1, tentativas + 1):
+    t, relogin = 1, 0
+    while True:
+        rq = urllib.request.Request(B + path, data=json.dumps(corpo).encode(),
+                                    headers={'Authorization': 'Bearer ' + _token(jwt),
+                                             'Content-Type': 'application/json'})
         try:
             d = json.loads(urllib.request.urlopen(rq, timeout=180).read().decode('utf-8-sig'))
             if d.get('Ok') is False or not isinstance(d.get('Result'), dict):
                 raise RuntimeError(f'API nao-OK/sem Result em {path}: {str(d)[:200]}')
             return d['Result']
         except (OSError, RuntimeError, json.JSONDecodeError, http.client.HTTPException) as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code == 401 and relogin < 2:
+                relogin += 1
+                print(f'   401 em {path}: entrando de novo no F360 e repetindo', flush=True)
+                login()
+                continue
+            det = _detalhe(e)
             if t == tentativas:
+                print(f'   falhou em {path}: {det[:500]}', flush=True)
                 raise
-            print(f'   retry {t}/{tentativas} em {path}: {type(e).__name__}: {str(e)[:120]}', flush=True)
+            print(f'   retry {t}/{tentativas} em {path}: {det[:300]}', flush=True)
             time.sleep(20 * t)
+            t += 1
 
 
 def extrato_vazio(res, pag, ini, fim):
