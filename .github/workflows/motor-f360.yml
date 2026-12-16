@@ -30,7 +30,7 @@ concurrency:
 jobs:
   motor:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 330   # 16/12/2026: recarga longa passou a 12 meses (~3 h); limite do GitHub é 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

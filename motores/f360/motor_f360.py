@@ -6,8 +6,11 @@ Rede MEO · rede-meo-sync
 Camadas:
   incremental    diária 06:00 BRT · parcelas + cartões por tipoDatas=Atualização, janela 7 dias · cadastros
   recarga_curta  domingo          · 3 últimas competências completas (pega exclusão) · cadastros
-  recarga_longa  dia 1º           · ano corrente completo · cadastros
-  extrato_diario também roda ao fim do incremental · extrato bancário das contas SANTANDER, últimos 10 dias
+  recarga_longa  dia 1º           · últimos 12 meses (16/12/2026; antes só o ano corrente) · cadastros
+  extrato_diario também roda ao fim do incremental · extrato bancário das contas SANTANDER, últimos 60 dias
+                 em janelas de até 31 dias (16/12/2026, MOT-09; antes 10 dias)
+  Cartões apagados no F360: detectados no banco por financeiro.f360_detectar_cartoes_excluidos (pg_cron,
+                 segunda-feira), a partir das recargas por data de Venda (16/12/2026, FIN-11)
   extrato_carga  manual           · extrato bancário mês a mês, EXTRATO_INI..EXTRATO_FIM (padrão 2025-01-01..hoje)
   conferir_abertos também roda no incremental (antes do pos_sync) · despesas em aberto do F360 x banco;
                  ausente em 2 dias diferentes → cancelada (financeiro.f360_conferir_abertos)
@@ -469,11 +472,14 @@ def extrato_rodar(cur, janelas):
     return sum(r['erros'] for _, r in resumos)
 
 
-def camada_extrato_diario(cur, dias=10):
+def camada_extrato_diario(cur, dias=60):
+    # 16/12/2026 (MOT-09): relê 60 dias (antes 10). Depois de 10 dias o status de conciliação ficava
+    # congelado no banco. Janelas de até 31 dias por conta (o F360 não aceita período maior numa chamada).
     fim = hoje_brt()
     ini = fim - dt.timedelta(days=dias)
-    print(f'== EXTRATO DIARIO {ini}..{fim}', flush=True)
-    return extrato_rodar(cur, [(ini.isoformat(), fim.isoformat())])
+    janelas = janelas_31(ini, fim)
+    print(f'== EXTRATO DIARIO {ini}..{fim} · {len(janelas)} janelas por conta', flush=True)
+    return extrato_rodar(cur, janelas)
 
 
 def janelas_mensais(ini, fim):
@@ -592,8 +598,9 @@ def camada_recarga_curta(cur):
 
 
 def camada_recarga_longa(cur):
-    h = hoje_brt()
-    recarga_competencias(cur, 'recarga_longa', [(h.year, m) for m in range(h.month, 0, -1)])
+    # 16/12/2026 (FIN-11): últimos 12 meses, do mais recente para o mais antigo. Antes era só o ano corrente:
+    # em janeiro a recarga relia só janeiro e o ano anterior ficava sem conferência de exclusões.
+    recarga_competencias(cur, 'recarga_longa', ultimas_competencias(12))
 
 
 # ----------------------------------------------------------------------------- MAIN
